@@ -1,21 +1,29 @@
 """
-Arma los mapas de barrios de las ciudades de Argentina para que la app los baje.
+Arma los mapas de barrios de las ciudades de un país para que la app los baje.
 
-Lo corre GitHub Actions (workflow "Mapas de barrios"), que tiene internet completo:
-  1. baja OpenStreetMap de Argentina (Geofabrik) y lo filtra con osmium-tool;
-  2. baja las divisiones de Overture Maps de Argentina;
-  3. corre esto: python mapas_barrios.py filtrado.osm.pbf overture.geojson carpeta_salida
+Lo corre GitHub Actions (workflow "Mapas de barrios", con herramientas/armar_mapas.sh), que tiene
+internet completo. Por cada país:
+  1. baja OpenStreetMap del país (Geofabrik) y lo filtra con osmium-tool;
+  2. baja las divisiones de Overture Maps de la caja del país;
+  3. corre esto: python mapas_barrios.py filtrado.osm.pbf overture.geojsonseq carpeta_salida [PAÍS]
+     (PAÍS = AR, MX, CO, CL, PE, UY o ES; sin nada, AR).
+  "python mapas_barrios.py --pais MX" muestra de dónde se baja cada cosa (lo usa armar_mapas.sh).
 
 Qué hace:
   - Ciudades: todos los nodos place=city y los place=town de 20.000 habitantes o más.
-    Radio según la población (de 4 a 15 km). Provincia: el límite de nivel 4 donde cae.
+    Radio según la población (de 4 a 15 km; hasta 20 km en las de 3 millones o más).
+    Provincia (estado, departamento, región): el límite administrativo donde cae la ciudad
+    (nivel 4; en España nivel 6, la provincia).
   - Barrios de cada ciudad, sin repetir nombres:
       a) polígonos de OSM (admin_level 9/10 y place=suburb/neighbourhood/quarter);
       b) polígonos de Overture (neighborhood/macrohood/microhood) que no estén ya;
       c) donde solo hay un punto (OSM), una forma aproximada (Voronoi), marcada "aprox".
   - Formas simplificadas (~4 m) y coordenadas con 5 decimales, para que pesen poco.
   - Salida: barrios/<slug>.geojson por ciudad + ciudades.json (índice para la app).
-Córdoba y CABA no se arman: la app trae los mapas oficiales.
+  - De Overture solo se toman los barrios del mismo país (en las ciudades de frontera no se
+    mezclan los del país vecino).
+En Argentina, Córdoba y CABA no se arman: la app trae los mapas oficiales.
+Argentina queda donde siempre (barrios/ y ciudades.json); cada otro país va en su carpeta (mx/, co/…).
 Datos © colaboradores de OpenStreetMap (ODbL) y Overture Maps Foundation (ODbL).
 """
 import datetime, json, math, os, re, sys, unicodedata, warnings
@@ -30,6 +38,19 @@ BARRIO = {"suburb", "neighbourhood", "quarter"}
 SUBTIPOS_OVERTURE = {"neighborhood", "macrohood", "microhood"}
 MIN_POBLACION_PUEBLO = 20_000
 MIN_BARRIOS = int(os.environ.get("MIN_BARRIOS", "8"))
+
+# geofabrik: extractos de OpenStreetMap (download.geofabrik.de/<ruta>-latest.osm.pbf).
+# caja: oeste,sur,este,norte, para bajar Overture. provincia: nivel administrativo que se muestra
+# al lado de la ciudad en la lista de la app.
+PAISES = {
+    "AR": {"nombre": "Argentina", "geofabrik": ["south-america/argentina"], "caja": "-73.6,-55.1,-53.6,-21.7", "provincia": "4"},
+    "MX": {"nombre": "México", "geofabrik": ["north-america/mexico"], "caja": "-118.5,14.4,-86.6,32.8", "provincia": "4"},
+    "CO": {"nombre": "Colombia", "geofabrik": ["south-america/colombia"], "caja": "-82.0,-4.3,-66.8,13.5", "provincia": "4"},
+    "CL": {"nombre": "Chile", "geofabrik": ["south-america/chile"], "caja": "-76.0,-56.0,-66.4,-17.4", "provincia": "4"},
+    "PE": {"nombre": "Perú", "geofabrik": ["south-america/peru"], "caja": "-81.4,-18.4,-68.6,0.0", "provincia": "4"},
+    "UY": {"nombre": "Uruguay", "geofabrik": ["south-america/uruguay"], "caja": "-58.5,-35.0,-53.0,-30.0", "provincia": "4"},
+    "ES": {"nombre": "España", "geofabrik": ["europe/spain", "africa/canary-islands"], "caja": "-18.3,27.5,4.4,43.9", "provincia": "6"},
+}
 
 
 def clave(s):
@@ -49,8 +70,9 @@ def poblacion(t):
 
 
 class Juntar(osmium.SimpleHandler):
-    def __init__(self):
+    def __init__(self, nivel_provincia="4"):
         super().__init__()
+        self.nivel_provincia = nivel_provincia
         self.wkb = osmium.geom.WKBFactory()
         self.poligonos, self.puntos, self.ciudades, self.provincias = [], [], [], []
 
@@ -72,7 +94,7 @@ class Juntar(osmium.SimpleHandler):
             return
         nivel = t.get("admin_level")
         es_barrio = (t.get("boundary") == "administrative" and nivel in ("9", "10")) or t.get("place") in BARRIO
-        es_provincia = t.get("boundary") == "administrative" and nivel == "4"
+        es_provincia = t.get("boundary") == "administrative" and nivel == self.nivel_provincia
         if not (es_barrio or es_provincia):
             return
         try:
@@ -96,14 +118,40 @@ def redondear(g):
     return transform(lambda x, y, z=None: (round(x, 5), round(y, 5)), g)
 
 
-def overture(ruta):
+def leer_overture(ruta):
+    """Los elementos de Overture, de a uno (los países enteros pesan mucho para cargarlos todos juntos).
+    Sirve para geojsonseq (uno por línea) y para geojson (una colección)."""
+    with open(ruta, encoding="utf-8") as f:
+        primera = f.readline()
+        f.seek(0)
+        if primera.lstrip("\x1e ").startswith('{"type":"FeatureCollection"') or primera.strip() in ("{", ""):
+            try:
+                yield from json.load(f)["features"]
+                return
+            except Exception:
+                f.seek(0)
+        for linea in f:
+            linea = linea.strip().lstrip("\x1e").rstrip(",")
+            if not linea.startswith("{"):
+                continue
+            try:
+                e = json.loads(linea)
+            except Exception:
+                continue
+            if e.get("type") == "Feature":
+                yield e
+
+
+def overture(ruta, pais="AR"):
     salida = []
     if not ruta or not os.path.exists(ruta):
         return salida
-    for f in json.load(open(ruta, encoding="utf-8"))["features"]:
-        p = f["properties"]
+    for f in leer_overture(ruta):
+        p = f.get("properties") or {}
         if p.get("subtype") not in SUBTIPOS_OVERTURE:
             continue
+        if p.get("country") and p["country"] != pais:
+            continue  # en la caja del país entran pedazos de los vecinos
         n = p.get("names") or {}
         if isinstance(n, str):
             n = json.loads(n)
@@ -119,19 +167,22 @@ def overture(ruta):
     return salida
 
 
-def main(pbf, ruta_overture, salida):
+def main(pbf, ruta_overture, salida, pais="AR"):
+    datos = PAISES[pais]
     os.makedirs(os.path.join(salida, "barrios"), exist_ok=True)
-    h = Juntar()
+    h = Juntar(datos["provincia"])
     h.apply_file(pbf, locations=True)
-    ov = overture(ruta_overture)
-    print(f"OSM: {len(h.poligonos)} polígonos, {len(h.puntos)} puntos, {len(h.ciudades)} ciudades, "
+    ov = overture(ruta_overture, pais)
+    print(f"{datos['nombre']}. OSM: {len(h.poligonos)} polígonos, {len(h.puntos)} puntos, {len(h.ciudades)} ciudades, "
           f"{len(h.provincias)} provincias. Overture: {len(ov)} barrios.")
     indice, usados = [], set()
     for nombre, pob, lon, lat in sorted(h.ciudades, key=lambda c: -c[1]):
         provincia = next((pn for pn, pg in h.provincias if pg.contains(Point(lon, lat))), "")
-        if clave(provincia).startswith("ciudad autonoma") or (clave(nombre) == "cordoba" and clave(provincia) == "cordoba"):
+        if pais == "AR" and (clave(provincia).startswith("ciudad autonoma")
+                             or (clave(nombre) == "cordoba" and clave(provincia) == "cordoba")):
             continue  # vienen dentro de la app, con el mapa oficial
-        radio = max(4.0, min(15.0, 3 + math.sqrt(max(pob, 1)) / 60))
+        tope = 20.0 if pob >= 3_000_000 else 15.0
+        radio = max(4.0, min(tope, 3 + math.sqrt(max(pob, 1)) / 60))
         ida, vuelta = a_metros(lat)
         centro_m = Point(*ida(lon, lat))
         circulo = transform(vuelta, centro_m.buffer(radio * 1000, 64))
@@ -202,7 +253,7 @@ def main(pbf, ruta_overture, salida):
         print(f"{nombre} ({provincia}): {len(features)} barrios {cuenta}")
     indice.sort(key=lambda c: clave(c["nombre"]))
     with open(os.path.join(salida, "ciudades.json"), "w", encoding="utf-8") as f:
-        json.dump({"version": datetime.date.today().isoformat(),
+        json.dump({"version": datetime.date.today().isoformat(), "pais": pais,
                    "atribucion": "© colaboradores de OpenStreetMap y Overture Maps Foundation (ODbL)",
                    "ciudades": indice}, f, ensure_ascii=False, separators=(",", ":"))
     total = sum(c["bytes"] for c in indice)
@@ -210,4 +261,9 @@ def main(pbf, ruta_overture, salida):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--pais":
+        # Para armar_mapas.sh: carpeta de salida, caja de Overture y extractos de Geofabrik.
+        d = PAISES[sys.argv[2].upper()]
+        print("" if sys.argv[2].upper() == "AR" else sys.argv[2].lower(), d["caja"], *d["geofabrik"], sep="|")
+    else:
+        main(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].upper() if len(sys.argv) > 4 else "AR")
