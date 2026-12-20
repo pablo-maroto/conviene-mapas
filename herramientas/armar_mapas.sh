@@ -11,6 +11,16 @@ PAISES="${*:-AR MX CO CL PE UY ES}"
 TMP="$(mktemp -d)"
 FILTRO="nwr/place=suburb,neighbourhood,quarter n/place=city,town wr/boundary=administrative"
 
+# Baja un extracto de OpenStreetMap: Geofabrik (con reintentos) y, si no contesta, la copia de OpenStreetMap Francia.
+bajar_osm() {
+  local base
+  for base in https://download.geofabrik.de https://download.openstreetmap.fr/extracts; do
+    if curl -sSfL --retry 4 --retry-delay 20 --retry-all-errors -o "$2" "$base/$1-latest.osm.pbf"; then return 0; fi
+    echo "· No se pudo bajar de $base"
+  done
+  return 1
+}
+
 armar() {
   local P="$1" carpeta caja extractos e i=0
   local T="$TMP/$P"
@@ -21,7 +31,7 @@ armar() {
   for e in ${extractos//|/ }; do
     i=$((i + 1))
     echo "· OpenStreetMap: $e"
-    curl -sSfL --retry 3 -o "$T/osm-$i.osm.pbf" "https://download.geofabrik.de/$e-latest.osm.pbf" || return 1
+    bajar_osm "$e" "$T/osm-$i.osm.pbf" || return 1
     # shellcheck disable=SC2086
     osmium tags-filter "$T/osm-$i.osm.pbf" $FILTRO -o "$T/filtrado-$i.osm.pbf" || return 1
     rm -f "$T/osm-$i.osm.pbf"
