@@ -18,6 +18,11 @@ bajar_osm() {
     if curl -sSfL --retry 4 --retry-delay 20 --retry-all-errors -o "$2" "$base/$1-latest.osm.pbf"; then return 0; fi
     echo "· No se pudo bajar de $base"
   done
+  # Para saber con qué nombre lo tiene la segunda fuente (no siempre coincide con el de Geofabrik).
+  echo "· Extractos que ofrece la segunda fuente en $(dirname "$1")/:"
+  curl -sSL --max-time 30 "https://download.openstreetmap.fr/extracts/$(dirname "$1")/" 2>/dev/null \
+    | grep -o 'href="[^"]*-latest\.osm\.pbf"' | sed 's/href=//' | tr -d '"' | tr '\n' ' ' | cut -c1-1500 || true
+  echo
   return 1
 }
 
