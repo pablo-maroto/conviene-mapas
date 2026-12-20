@@ -21,7 +21,8 @@ Qué hace:
   - Formas simplificadas (~4 m) y coordenadas con 5 decimales, para que pesen poco.
   - Salida: barrios/<slug>.geojson por ciudad + ciudades.json (índice para la app).
   - De Overture solo se toman los barrios del mismo país (en las ciudades de frontera no se
-    mezclan los del país vecino).
+    mezclan los del país vecino), y las ciudades que no caen en ninguna provincia del país se saltean
+    (son del otro lado de la frontera).
 En Argentina, Córdoba y CABA no se arman: la app trae los mapas oficiales.
 Argentina queda donde siempre (barrios/ y ciudades.json); cada otro país va en su carpeta (mx/, co/…).
 Datos © colaboradores de OpenStreetMap (ODbL) y Overture Maps Foundation (ODbL).
@@ -101,12 +102,14 @@ class Juntar(osmium.SimpleHandler):
             g = shapely.wkb.loads(self.wkb.create_multipolygon(a), hex=True)
         except Exception:
             return
+        if not g.is_valid and es_provincia:
+            g = g.buffer(0)  # una provincia mal cerrada dejaría afuera a todas sus ciudades
         if g.is_empty or not g.is_valid:
             return
         if es_barrio:
             self.poligonos.append((nombre, g))
         else:
-            self.provincias.append((nombre, prep(g.simplify(0.01))))
+            self.provincias.append((nombre, prep(g.simplify(0.002))))
 
 
 def a_metros(lat0):
@@ -178,6 +181,8 @@ def main(pbf, ruta_overture, salida, pais="AR"):
     indice, usados = [], set()
     for nombre, pob, lon, lat in sorted(h.ciudades, key=lambda c: -c[1]):
         provincia = next((pn for pn, pg in h.provincias if pg.contains(Point(lon, lat))), "")
+        if not provincia and h.provincias:
+            continue  # es del país vecino: los extractos traen un poco del otro lado de la frontera
         if pais == "AR" and (clave(provincia).startswith("ciudad autonoma")
                              or (clave(nombre) == "cordoba" and clave(provincia) == "cordoba")):
             continue  # vienen dentro de la app, con el mapa oficial
