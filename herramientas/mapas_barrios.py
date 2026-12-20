@@ -65,6 +65,18 @@ def slug(s):
     return clave(s).replace(" ", "-")
 
 
+def otros_nombres(t, nombre):
+    """Otros nombres con los que la gente busca la ciudad ("Cusco" para "Cuzco", "Valencia" para "València")."""
+    vistos, otros = {clave(nombre)}, []
+    for k in ("name:es", "alt_name:es", "alt_name", "short_name", "loc_name"):
+        for n in (t.get(k) or "").split(";"):
+            n = n.strip()
+            if n and len(n) <= 40 and clave(n) not in vistos:
+                vistos.add(clave(n))
+                otros.append(n)
+    return otros[:4]
+
+
 def poblacion(t):
     m = re.sub(r"[^\d]", "", t or "")
     return int(m) if m else 0
@@ -86,7 +98,7 @@ class Juntar(osmium.SimpleHandler):
         if lugar in BARRIO:
             self.puntos.append((nombre, n.location.lon, n.location.lat))
         elif lugar == "city" or (lugar == "town" and poblacion(t.get("population")) >= MIN_POBLACION_PUEBLO):
-            self.ciudades.append((nombre, poblacion(t.get("population")), n.location.lon, n.location.lat))
+            self.ciudades.append((nombre, poblacion(t.get("population")), n.location.lon, n.location.lat, otros_nombres(t, nombre)))
 
     def area(self, a):
         t = a.tags
@@ -179,7 +191,7 @@ def main(pbf, ruta_overture, salida, pais="AR"):
     print(f"{datos['nombre']}. OSM: {len(h.poligonos)} polígonos, {len(h.puntos)} puntos, {len(h.ciudades)} ciudades, "
           f"{len(h.provincias)} provincias. Overture: {len(ov)} barrios.")
     indice, usados = [], set()
-    for nombre, pob, lon, lat in sorted(h.ciudades, key=lambda c: -c[1]):
+    for nombre, pob, lon, lat, otros in sorted(h.ciudades, key=lambda c: -c[1]):
         provincia = next((pn for pn, pg in h.provincias if pg.contains(Point(lon, lat))), "")
         if not provincia and h.provincias:
             continue  # es del país vecino: los extractos traen un poco del otro lado de la frontera
@@ -255,6 +267,8 @@ def main(pbf, ruta_overture, salida, pais="AR"):
         cuenta = {k: sum(1 for _, fu, _ in todos if fu == k) for k in ("osm", "overture", "aprox")}
         indice.append({"slug": s, "nombre": nombre, "provincia": provincia, "lat": round(lat, 5), "lon": round(lon, 5),
                        "radioKm": round(radio, 1), "barrios": len(features), "bytes": os.path.getsize(ruta), "fuentes": cuenta})
+        if otros:
+            indice[-1]["otros"] = otros
         print(f"{nombre} ({provincia}): {len(features)} barrios {cuenta}")
     indice.sort(key=lambda c: clave(c["nombre"]))
     with open(os.path.join(salida, "ciudades.json"), "w", encoding="utf-8") as f:
